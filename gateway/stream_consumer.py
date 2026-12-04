@@ -1310,11 +1310,39 @@ class GatewayStreamConsumer:
         return self._clean_for_display(prefix)
 
     def _continuation_text(self, final_text: str) -> str:
-        """Return only the part of final_text the user has not already seen."""
+        """Return only the part of final_text the user has not already seen.
+
+        If the already-visible prefix ends INSIDE a ``` code block, the tail
+        would arrive as a new message with no opening fence: Discord then
+        renders the rest of the block as plain prose and the old closing
+        fence opens a stray block further down. Reopen the fence (with its
+        language tag) at the start of the continuation so it renders on its
+        own. (Local fix 2026-12-03.)
+        """
         prefix = self._fallback_prefix or self._visible_prefix()
         if prefix and final_text.startswith(prefix):
-            return final_text[len(prefix):].lstrip()
+            tail = final_text[len(prefix):].lstrip()
+            lang = self._open_fence_lang(prefix)
+            if lang is not None and tail:
+                tail = f"```{lang}\n{tail}"
+            return tail
         return final_text
+
+    @staticmethod
+    def _open_fence_lang(text: str) -> "Optional[str]":
+        """Language tag of the ``` block left open at the end of *text*, else None."""
+        in_code = False
+        lang = ""
+        for line in text.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if in_code:
+                    in_code, lang = False, ""
+                else:
+                    in_code = True
+                    tag = stripped[3:].strip()
+                    lang = tag.split()[0] if tag else ""
+        return lang if in_code else None
 
     @staticmethod
     def _balance_fences_across_chunks(chunks: "list[str]") -> "list[str]":
