@@ -8242,6 +8242,7 @@ class AIAgent:
             subagent_id=function_args.get("subagent_id"),
             message=function_args.get("message"),
             parent_agent=self,
+            reasoning_effort=function_args.get("reasoning_effort"),
         )
 
     def _invoke_tool(self, function_name: str, function_args: dict, effective_task_id: str,

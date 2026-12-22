@@ -1480,6 +1480,35 @@ def _inherit_parent_base_url(parent_agent, fallback_base_url: Optional[str]) -> 
     return fallback_base_url or None
 
 
+# Effort levels a delegate_task call may request, weakest to strongest. The
+# option only ever RAISES a child above what it would inherit.
+_REQUESTABLE_EFFORTS = ("xhigh", "max")
+
+
+def _raise_child_reasoning(inherited: Optional[dict], requested: Any) -> Optional[dict]:
+    """Return the child's reasoning config after an optional per-task raise.
+
+    Unknown values and requests at or below the inherited level leave the
+    inherited config untouched, so a bad value can never lower effort.
+    """
+    from hermes_constants import VALID_REASONING_EFFORTS, parse_reasoning_effort
+
+    if requested is None or requested == "":
+        return inherited
+    level = str(requested).strip().lower()
+    if level not in _REQUESTABLE_EFFORTS:
+        logger.warning(
+            "delegate_task: ignoring unsupported reasoning_effort %r", requested
+        )
+        return inherited
+    current = (inherited or {}).get("effort")
+    if current in VALID_REASONING_EFFORTS and VALID_REASONING_EFFORTS.index(
+        current
+    ) >= VALID_REASONING_EFFORTS.index(level):
+        return inherited
+    return parse_reasoning_effort(level)
+
+
 def _build_child_agent(
     task_index: int,
     goal: str,
@@ -1503,6 +1532,8 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Per-task effort raise ('xhigh' / 'max'); never lowers the child.
+    reasoning_effort: Optional[str] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -1745,6 +1776,7 @@ def _build_child_agent(
                 )
     except Exception as exc:
         logger.debug("Could not load delegation reasoning_effort: %s", exc)
+    child_reasoning = _raise_child_reasoning(child_reasoning, reasoning_effort)
 
     # Inherit the parent's fallback provider chain so subagents can recover
     # from rate-limits and credential exhaustion exactly like the top-level
@@ -3494,6 +3526,7 @@ def delegate_task(
     subagent_id: Optional[str] = None,
     message: Optional[str] = None,
     parent_agent=None,
+    reasoning_effort: Optional[str] = None,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks, or control
@@ -3746,6 +3779,8 @@ def delegate_task(
                 override_acp_command=creds.get("command"),
                 override_acp_args=creds.get("args"),
                 role=effective_role,
+                # Per-task raise beats the top-level one.
+                reasoning_effort=t.get("reasoning_effort") or reasoning_effort,
             )
         except ValueError as exc:
             # Explicit-pin preflight failures (e.g. pinned delegation.command
@@ -4660,6 +4695,11 @@ DELEGATE_TASK_SCHEMA = {
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
                         },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "enum": ["xhigh", "max"],
+                            "description": "Per-task effort raise. See top-level 'reasoning_effort'.",
+                        },
                         "output_schema": {
                             "type": "object",
                             "description": (
@@ -4685,6 +4725,18 @@ DELEGATE_TASK_SCHEMA = {
                 "type": "string",
                 "enum": ["leaf", "orchestrator"],
                 "description": "(rebuilt at get_definitions() time)",
+            },
+            "reasoning_effort": {
+                "type": "string",
+                "enum": ["xhigh", "max"],
+                "description": (
+                    "Optional: raise this subagent's reasoning effort above "
+                    "the level it inherits from you. Omit for normal work. "
+                    "Use 'xhigh' for long or hard multi-step work (deep "
+                    "debugging, large refactors, audits, careful review); "
+                    "'max' only when xhigh is clearly not enough. Slower and "
+                    "uses more of the usage limit. Never lowers effort."
+                ),
             },
             "output_schema": {
                 "type": "object",
@@ -4803,6 +4855,7 @@ registry.register(
         subagent_id=args.get("subagent_id"),
         message=args.get("message"),
         parent_agent=kw.get("parent_agent"),
+        reasoning_effort=args.get("reasoning_effort"),
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",
