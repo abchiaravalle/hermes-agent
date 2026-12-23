@@ -4886,6 +4886,38 @@ class SlackAdapter(BasePlatformAdapter):
                 return str(authorization["team_id"])
         return ""
 
+    def _receiving_team_id(self, event: dict, body: Optional[dict] = None) -> str:
+        """Workspace whose installation received *event*.
+
+        In a Slack Connect channel ``event["team"]`` is the SENDER's workspace,
+        and Slack's ``message`` and ``app_mention`` copies of one post do not
+        both carry it. Keying on it gave the two copies different dedup ids and
+        different sessions, so one post was answered twice. Prefer a workspace
+        this app is actually installed in; fall back to the payload order.
+        """
+        installed = getattr(self, "_team_clients", None) or {}
+        if installed:
+            candidates: list = []
+            if isinstance(body, dict):
+                candidates.extend(
+                    a.get("team_id")
+                    for a in body.get("authorizations") or []
+                    if isinstance(a, dict)
+                )
+            for payload in (body, event):
+                if isinstance(payload, dict):
+                    team = payload.get("team")
+                    candidates.append(payload.get("team_id"))
+                    candidates.append(team.get("id") if isinstance(team, dict) else team)
+            for candidate in candidates:
+                if isinstance(candidate, str) and candidate in installed:
+                    return candidate
+            # Only the sender's workspace is named: with a single installation
+            # there is no other workspace that could have received the event.
+            if len(installed) == 1:
+                return str(next(iter(installed)))
+        return self._event_team_id(event, body)
+
     @staticmethod
     def _context_channel_id(context: Any) -> str:
         """Extract the actively viewed channel from either Slack context shape."""
@@ -5535,7 +5567,7 @@ class SlackAdapter(BasePlatformAdapter):
         if not channel_id or not file_id:
             return
 
-        team_id = self._event_team_id(event, body)
+        team_id = self._receiving_team_id(event, body)
         try:
             client = self._team_clients.get(team_id) if team_id else None
             info_resp = await (client or self._get_client(channel_id)).files_info(
@@ -5809,11 +5841,19 @@ class SlackAdapter(BasePlatformAdapter):
         # unique within one workspace, so two teams' events with the same ts
         # must not suppress each other.
         event_ts = event.get("_slack_changed_event_ts") or event.get("ts", "")
-        dedup_team_id = self._event_team_id(event, payload)
+        dedup_team_id = self._receiving_team_id(event, payload)
         if event_ts and self._dedup.is_duplicate(
             self._workspace_event_id(dedup_team_id, event_ts)
         ):
             return
+        # An edit that adds the @mention arrives as message_changed AND as an
+        # app_mention carrying the original ts. Record that ts too, so the
+        # second copy is recognised.
+        original_ts = event.get("ts", "")
+        if original_ts and original_ts != event_ts:
+            self._dedup.is_duplicate(
+                self._workspace_event_id(dedup_team_id, original_ts)
+            )
 
         channel_id = event.get("channel", "")
         if self._is_ignored_channel(channel_id):
@@ -5987,7 +6027,7 @@ class SlackAdapter(BasePlatformAdapter):
 
         channel_id = event.get("channel", "")
         ts = event.get("ts", "")
-        outer_team_id = self._event_team_id(event, payload)
+        outer_team_id = self._receiving_team_id(event, payload)
         assistant_meta = self._lookup_assistant_thread_metadata(
             event,
             channel_id=channel_id,
