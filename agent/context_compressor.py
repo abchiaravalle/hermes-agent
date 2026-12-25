@@ -4327,6 +4327,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         turns_to_summarize: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         memory_context: str = "",
+        _force_main_runtime: bool = False,
     ) -> Optional[str]:
         """Generate a structured summary of conversation turns.
 
@@ -4651,7 +4652,13 @@ This compaction should PRIORITISE preserving all information related to the focu
                 # fall back to the model's native output ceiling.
                 # timeout resolved from auxiliary.compression.timeout config by call_llm
             }
-            if self.summary_model:
+            if _force_main_runtime:
+                # Explicit provider/model beat auxiliary.compression config;
+                # otherwise the "main model" retry re-resolves to the same
+                # configured aux model that just returned nothing.
+                call_kwargs["provider"] = self.provider
+                call_kwargs["model"] = self.model
+            elif self.summary_model:
                 call_kwargs["model"] = self.summary_model
             _aux_provider = ""
             _aux_model = self.summary_model or ""
@@ -4661,7 +4668,8 @@ This compaction should PRIORITISE preserving all information related to the focu
 
                 _resolved_provider, _resolved_model, _, _, _ = _resolve_task_provider_model(
                     "compression",
-                    model=(self.summary_model or ""),
+                    provider=call_kwargs.get("provider"),
+                    model=(call_kwargs.get("model") or ""),
                 )
                 _aux_provider = _resolved_provider or ""
                 _aux_model = _resolved_model or _aux_model or self.model or ""
@@ -4713,11 +4721,35 @@ This compaction should PRIORITISE preserving all information related to the focu
             # main-model fallback + cooldown machinery as a transport error,
             # rather than replacing real context with an empty summary.
             if not content.strip():
-                raise RuntimeError(
+                _finish = getattr(response.choices[0], "finish_reason", None)
+                _empty_msg = (
                     "Context compression LLM returned empty content "
-                    f"(provider={self.provider or 'auto'} "
-                    f"model={self.summary_model or self.model})"
+                    f"(provider={_aux_provider or self.provider or 'auto'} "
+                    f"model={_aux_model or self.model} "
+                    f"finish_reason={_finish or 'unknown'})"
                 )
+                # auxiliary.compression.model lives in config, not in
+                # self.summary_model, so the generic main-model fallback below
+                # never fires for it. Retry once on the session's own model.
+                if (
+                    not _force_main_runtime
+                    and not self.summary_model
+                    and self.provider
+                    and self.model
+                    and _aux_model
+                    and _aux_model != self.model
+                ):
+                    logger.warning(
+                        "%s. Retrying once on main model '%s'.",
+                        _empty_msg, self.model,
+                    )
+                    return self._generate_summary(
+                        turns_to_summarize,
+                        focus_topic=focus_topic,
+                        memory_context=memory_context,
+                        _force_main_runtime=True,
+                    )
+                raise RuntimeError(_empty_msg)
             # Strip reasoning blocks the summarizer model may have emitted
             # (<think>...</think> etc. from thinking models like MiniMax,
             # DeepSeek, QwQ). Without this the trace is stored in
