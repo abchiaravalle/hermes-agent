@@ -4101,7 +4101,39 @@ class GatewaySlashCommandsMixin:
                 example = t("gateway.footer.example_line", preview=preview)
         return t("gateway.footer.saved", state=state, example=example)
 
+    @staticmethod
+    def _compression_busy_notice() -> str:
+        return ("A summary is already in progress or its lock could not be checked. "
+                "This request did not run. Wait for a result before resending.")
+
+    def _reserve_compression_slot(self, key: str) -> bool:
+        """Atomically (no await) claim this process's one slot per conversation."""
+        active = self.__dict__.setdefault("_compressing_keys", set())
+        if key in active:
+            return False
+        active.add(key)
+        return True
+
+    async def _claim_compression_slot(self, key: str) -> bool:
+        # The durable lease check also catches compaction inside a running turn.
+        if await self._session_has_compression_in_flight(key):
+            return False
+        return self._reserve_compression_slot(key)
+
     async def _handle_compress_command(self, event: MessageEvent) -> str:
+        from hermes_cli.partial_compress import extract_compress_flags
+        _, preview, _ = extract_compress_flags((event.get_command_args() or "").strip())
+        if preview:
+            return await self._scoped_compress_command(event)
+        key = self._session_key_for_source(event.source)
+        if not await self._claim_compression_slot(key):
+            return self._compression_busy_notice()
+        try:
+            return await self._scoped_compress_command(event)
+        finally:
+            self._compressing_keys.discard(key)
+
+    async def _scoped_compress_command(self, event: MessageEvent) -> str:
         """Profile-scoping wrapper around manual /compress.
 
         Multiplexed gateways resolve credentials through the fail-closed
@@ -4340,6 +4372,12 @@ class GatewaySlashCommandsMixin:
                         describe_compression_lock_skip,
                     )
                     return describe_compression_lock_skip(_lock_skipped)
+
+                if getattr(compressor, "_last_compress_aborted", False) is True:
+                    from agent.redact import redact_sensitive_text
+                    reason = getattr(compressor, "_last_summary_error", None) or "summary unavailable"
+                    detail = redact_sensitive_text(str(reason), force=True)[:240]
+                    return f"⚠️ Compaction failed: {detail}. No summary saved. History unchanged."
 
                 if partial and tail:
                     compressed = rejoin_compressed_head_and_tail(compressed, tail)

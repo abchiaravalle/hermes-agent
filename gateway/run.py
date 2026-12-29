@@ -250,6 +250,18 @@ def _reset_hygiene_failure_streak(gateway, session_key: str) -> None:
             logger.debug("hygiene failure streak persistent reset failed: %s", exc)
 
 
+def _hygiene_model_threshold(model, config):
+    """Honor earlier per-model triggers without weakening the 85% safety check."""
+    from agent.context_compressor import resolve_model_threshold
+    section = config.get("compression") if isinstance(config, dict) else None
+    raw = section.get("model_thresholds") if isinstance(section, dict) else None
+    if not isinstance(raw, dict):
+        return 0.85
+    overrides = {str(k): v for k, v in raw.items()
+                 if type(v) in (int, float) and 0 < v < 1}
+    return min(0.85, resolve_model_threshold(model, overrides, 0.85))
+
+
 def hygiene_compaction_recovered(
     *,
     aborted: bool,
@@ -9591,6 +9603,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         SQLite ``get_compression_lock_holder`` SELECT — are offloaded to a
         worker thread so a large state.db never freezes the event loop (#5).
         """
+        if session_key in getattr(self, "_compressing_keys", ()):
+            return True
         session_store = getattr(self, "session_store", None)
         if not session_key or session_store is None:
             return False
@@ -18930,6 +18944,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     config_context_length=_hyg_config_context_length,
                     provider=_hyg_provider or "",
                 )
+                _hyg_threshold_pct = _hygiene_model_threshold(_hyg_model, _hyg_data)
                 _compress_token_threshold = int(
                     _hyg_context_length * _hyg_threshold_pct
                 )
@@ -18996,6 +19011,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 )
                                 _needs_compress = False
 
+                # A manual /compress already owns this conversation: skip this
+                # pass but still run the turn. Other processes are covered by
+                # the durable lease inside _compress_context.
+                if _needs_compress and not self._reserve_compression_slot(session_key):
+                    logger.info(
+                        "Session hygiene: skipping %s; /compress is already running",
+                        session_entry.session_id,
+                    )
+                    _needs_compress = False
+
                 if _needs_compress:
                     logger.info(
                         "Session hygiene: %s messages, ~%s tokens (%s) — auto-compressing "
@@ -19006,9 +19031,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         f"{_compress_token_threshold:,}",
                     )
 
-                    _hyg_meta = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
-
                     try:
+                        _hyg_meta = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
                         from agent.conversation_compression import CompressionCommitFence
                         from run_agent import AIAgent
 
@@ -19525,6 +19549,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         logger.warning(
                             "Session hygiene auto-compress failed: %s", e
                         )
+                    finally:
+                        self._compressing_keys.discard(session_key)
 
         # First-message onboarding -- only on the very first interaction ever.
         # Delivered on the current user message (sidecar), NOT the ephemeral
