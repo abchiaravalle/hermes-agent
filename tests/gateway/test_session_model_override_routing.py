@@ -137,3 +137,23 @@ fallback_providers:
     assert runtime_kwargs["api_key"] == "sk-openrouter"
 
 
+
+
+def test_pinned_conversation_replaces_credential_stored_by_model_switch(monkeypatch):
+    """A /model override keeps the key it was created with; a credential pin wins."""
+    runner = _make_runner()
+    runner._session_model_overrides["k"] = {
+        "model": "claude-x", "provider": "anthropic", "api_key": "old",
+        "base_url": "https://api.anthropic.com", "api_mode": "anthropic_messages",
+    }
+    pool = object()
+    monkeypatch.setattr(
+        "agent.credential_pool.pinned_credential_label",
+        lambda provider: "pinned" if provider == "anthropic" else None,
+    )
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs_for_provider",
+        lambda provider: {"api_key": "pinned-key", "credential_pool": pool},
+    )
+    model, runtime = runner._resolve_session_agent_runtime(session_key="k")
+    assert (model, runtime["api_key"], runtime["credential_pool"]) == ("claude-x", "pinned-key", pool)

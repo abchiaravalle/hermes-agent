@@ -7697,6 +7697,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "credential_pool": override.get("credential_pool"),
             }
             if override_runtime.get("api_key"):
+                from agent.credential_pool import pinned_credential_label
+
+                if pinned_credential_label(override_runtime.get("provider") or ""):
+                    # /model stored whichever credential was active when it ran.
+                    # A pinned conversation must use its own; raises if it can't.
+                    fresh = _resolve_runtime_agent_kwargs_for_provider(
+                        override_runtime["provider"]
+                    )
+                    override_runtime["api_key"] = fresh.get("api_key")
+                    override_runtime["credential_pool"] = fresh.get("credential_pool")
                 if override_runtime.get("credential_pool") is None:
                     override_runtime["credential_pool"] = _credential_pool_for_provider(
                         override.get("provider")
