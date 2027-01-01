@@ -1427,6 +1427,13 @@ def resolve_anthropic_token() -> Optional[str]:
 
     Returns the token string or None.
     """
+    # A conversation locked to one credential (config ``credential_pins``) must
+    # never fall through to the env token or Claude Code login of another account.
+    from agent.credential_pool import pinned_credential_label
+
+    if pinned_credential_label("anthropic"):
+        return _resolve_anthropic_pool_token()
+
     creds: Optional[Dict[str, Any]] = None
     creds_loaded = False
 

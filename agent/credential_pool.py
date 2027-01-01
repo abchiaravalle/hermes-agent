@@ -3129,6 +3129,40 @@ def _seed_custom_pool(pool_key: str, entries: List[PooledCredential]) -> Tuple[b
     return changed, active_sources
 
 
+def pinned_credential_label(provider: str) -> Optional[str]:
+    """Return the credential label the current conversation is locked to, if any.
+
+    config.yaml::
+
+        credential_pins:
+          anthropic:
+            "<chat or thread id>": <credential label>
+
+    Applies to chat turns in that chat/thread and to cron jobs delivering to
+    it. Only the task-local ContextVars are consulted, never ``os.environ``:
+    session ids are bridged into tool subprocesses, and pool-maintenance
+    commands started from a pinned thread must still see every credential.
+    """
+    config = _load_config_safe()
+    pins = (config or {}).get("credential_pins")
+    pins = pins.get((provider or "").strip().lower()) if isinstance(pins, dict) else None
+    if not isinstance(pins, dict) or not pins:
+        return None
+    from gateway.session_context import _UNSET, _VAR_MAP
+
+    by_id = {str(key): str(label).strip() for key, label in pins.items() if label}
+    for name in (
+        "HERMES_SESSION_THREAD_ID",
+        "HERMES_SESSION_CHAT_ID",
+        "HERMES_CRON_AUTO_DELIVER_THREAD_ID",
+        "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
+    ):
+        value = _VAR_MAP[name].get()
+        if value is not _UNSET and value and str(value) in by_id:
+            return by_id[str(value)]
+    return None
+
+
 def load_pool(provider: str) -> CredentialPool:
     provider = (provider or "").strip().lower()
     raw_entries = read_credential_pool(provider)
@@ -3192,4 +3226,12 @@ def load_pool(provider: str) -> CredentialPool:
             [entry.to_dict() for entry in sorted(entries, key=lambda item: item.priority)],
             removed_ids=disk_ids - new_ids,
         )
+    pinned = pinned_credential_label(provider)
+    if pinned:
+        # Fail closed: an unknown label yields an empty pool, never another
+        # account. Persisting stays safe because write_credential_pool merges
+        # the on-disk entries this view leaves out.
+        entries = [entry for entry in entries if entry.label == pinned]
+        if not entries:
+            logger.warning("Pinned %s credential %r is not in the pool", provider, pinned)
     return CredentialPool(provider, entries)
